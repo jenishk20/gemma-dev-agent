@@ -17,6 +17,8 @@ set -eo pipefail
 trap 'echo "FAILED: line $LINENO exited with code $? at $(date +%T)"' ERR
 
 TEACHER=${TEACHER:-moonshotai/Kimi-K2.7-Code}   # hosted model that plays the agent
+SUB=${SUB:-submissions/teacher_kimi}           # agent text it runs; 31B self-distillation: TEACHER=google/gemma-4-31B-it SUB=submissions/31b_v2_gen
+TAG=${TAG:-teacher}                            # results folder prefix (31B: TAG=self_31b_v2_gen)
 N=${N:-0}                                       # number of training tasks (0 = all 100)
 C=${C:-6}                                       # tasks at the same time
 BUDGET=${BUDGET:-10}                            # USD per try; every model call is refused after this
@@ -33,9 +35,9 @@ KEYF=$GDA_ROOT/.wandb_key
 chmod 600 "$KEYF"
 export WANDB_API_KEY=$(tr -d ' \n\r' < "$KEYF")
 TRY=${SLURM_ARRAY_TASK_ID:-1}
-OUT=$GDA_ROOT/results/teacher_${SLURM_ARRAY_JOB_ID:-$SLURM_JOB_ID}_try$TRY
+OUT=$GDA_ROOT/results/${TAG}_${SLURM_ARRAY_JOB_ID:-${SLURM_JOB_ID:-$(date +%m%d%H%M)}}_try$TRY
 mkdir -p "$OUT"
-echo "try $TRY | job $SLURM_JOB_ID on $(hostname) | commit $(git rev-parse --short HEAD) | teacher=$TEACHER tasks=$N concurrency=$C budget=\$$BUDGET | $(date)"
+echo "try $TRY | job $SLURM_JOB_ID on $(hostname) | commit $(git rev-parse --short HEAD) | teacher=$TEACHER sub=$SUB tasks=$N concurrency=$C budget=\$$BUDGET | $(date)"
 
 # The 100 training tasks only (the 29 test tasks stay unseen).
 TRAIN=$OUT/tasks_train100.jsonl              # one copy per try, so parallel tries never race on it
@@ -47,7 +49,7 @@ open(sys.argv[2], "w").write("".join(rows))
 print(f"{len(rows)} training tasks -> {sys.argv[2]}")
 EOF
 
-PATH=$GDA_ROOT/bootstrap/bin:$PATH "$PY" tools/run_local_eval.py --submission submissions/teacher_kimi \
+PATH=$GDA_ROOT/bootstrap/bin:$PATH "$PY" tools/run_local_eval.py --submission "$SUB" \
   --tasks "$TRAIN" --limit "$N" --concurrency "$C" --teacher "$TEACHER" --budget-usd "$BUDGET" --results "$OUT"
 echo "spend: $(cat "$OUT/teacher_spend.json" | tr -d '\n ')"
 echo "finished $(date)"

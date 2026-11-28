@@ -64,6 +64,10 @@ class BudgetGuard:
         self.price = TEACHER_PRICES[model] if model else (0.0, 0.0, 0.0)
         self.budget = budget_usd if model else float("inf")
         self.strip_reasoning = model is not None            # only W&B rejects the duplicate thought field
+        # Gemma thinks only when the chat template is told to. Locally that is vLLM's
+        # --default-chat-template-kwargs (set by adk_submission); a hosted Gemma needs it on every request,
+        # or the runs come back without thoughts (and training on them teaches the model to stop thinking).
+        self.extra_body = {"chat_template_kwargs": {"enable_thinking": True}} if model and "gemma" in model.lower() else None
         self.log_file = log_file
         self.spent, self.calls, self.tokens_in, self.tokens_cached, self.tokens_out, self.next_print = 0.0, 0, 0, 0, 0, 0.5
         self.failures = 0
@@ -133,6 +137,8 @@ class BudgetGuard:
                 raise RuntimeError(f"teacher budget of ${guard.budget:.2f} reached; no more model calls")
             if guard.strip_reasoning:
                 one_reasoning_field(kw.get("messages"))
+            if guard.extra_body:
+                kw["extra_body"] = {**(kw.get("extra_body") or {}), **guard.extra_body}
             try:
                 res = await orig(*a, **kw)
             except Exception as e:                         # make failed calls visible in the job log
