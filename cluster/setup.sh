@@ -77,6 +77,6 @@ echo "== checks"
 "$PY" -c "import vllm, torch, swegemma, adk_submission; print('vllm', vllm.__version__, '| torch', torch.__version__, '| swegemma ok')"
 "$PY" -c "import json; n=sum(1 for _ in open('$GDA_ROOT/data/tasks.jsonl')); print(n, 'tasks')"
 ls "$GDA_ROOT/data/snapshots" | wc -l | xargs echo "snapshots:"
-du -sh "$GDA_ROOT"/models/* "$GDA_ROOT/data"
-cd "$REPO" && for s in submissions/*_baseline.zip; do "$PY" tools/validate_submission.py "$s" | tail -1; done
+du -sh "$GDA_ROOT"/models/* "$GDA_ROOT/data" 2>/dev/null || true      # a CPU box has no weights
+cd "$REPO" && for s in submissions/*_baseline.zip; do [ -f "$s" ] || continue; "$PY" tools/validate_submission.py "$s" | tail -1; done
 echo "SETUP DONE. Next: sbatch cluster/eval.sbatch"
