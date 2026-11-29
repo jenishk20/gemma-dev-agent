@@ -1,0 +1,241 @@
+"""Run the cluster scripts on Modal (no cluster needed). Same paths as the cluster, so cluster/*.sh run unchanged.
+
+  image   Kaggle's exact package set (wheelhouse + cluster/requirements-lock.txt) in /opt/venv, built once
+  volume  "gda" at /scratch/phalle.y/gda: competition data, models, test libraries, results, adapters, logs
+  code    this repo, mounted fresh at /scratch/phalle.y/gemma-dev-agent on every run (never .env)
+  secret  "gda-keys": KAGGLE_API_KEY, WANDB_API_KEY, WANDB_ENTITY
+
+    M=~/Northeastern/Projects/valshack-tinker-cp/.venv/bin/modal
+    $M run cloud/modal_app.py::setup                                   # data + test libraries + weights (CPU)
+    $M run cloud/modal_app.py::job --kind cpu --name x --cmd 'bash cluster/ood_teacher.sh'
+    $M run cloud/modal_app.py::job --kind l40s --name y --cmd 'SUB=submissions/e4b_baseline N=2 bash cluster/eval.sbatch'
+    $M volume get gda logs/<name>.out -                                 # read a job's log
+
+Every job appends {name, kind, seconds, usd} to logs/ledger.jsonl on the volume and results_cloud/ledger.jsonl
+locally; `job` refuses to start once the local ledger reaches BUDGET_USD.
+"""
+import json
+import os
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+import modal
+
+BUDGET_USD = 80.0
+GDA = "/scratch/phalle.y/gda"
+REPO = "/scratch/phalle.y/gemma-dev-agent"
+LOCAL = Path(__file__).resolve().parent.parent
+
+# Modal list prices (modal.com/pricing, 2026-11-29), USD per hour; CPU per physical core, memory per GiB
+GPU_HOUR = {None: 0.0, "L4": 0.7992, "L40S": 1.9512, "A100-80GB": 2.4984, "H100": 3.9492, "H200": 4.5396}
+CORE_HOUR, GIB_HOUR = 0.04716, 0.007992
+KINDS = {  # kind: (gpu, physical cores, memory GiB)
+    "cpu": (None, 8, 24),
+    "l4": ("L4", 8, 32),
+    "l40s": ("L40S", 8, 32),
+    "h100": ("H100", 8, 64),
+    "h200": ("H200", 8, 128),
+}
+
+
+def usd_per_hour(kind):
+    gpu, cores, mem = KINDS[kind]
+    return GPU_HOUR[gpu] + cores * CORE_HOUR + mem * GIB_HOUR
+
+
+# GPU functions only with GDA_GPU=1 (Modal refuses to deploy any GPU function until the account has a payment
+# method). Baked into the image env so the container defines the same functions as the deploy.
+GPU_ON = os.environ.get("GDA_GPU", "0")
+app = modal.App("gda")
+vol = modal.Volume.from_name("gda", create_if_missing=True, version=2)
+secret = modal.Secret.from_name("gda-keys")
+
+WHEELS = "/opt/wheelhouse"
+image = (
+    modal.Image.from_registry("ubuntu:24.04", add_python="3.12")
+    .apt_install("unzip", "git", "build-essential", "curl", "rsync", "ca-certificates", "util-linux")
+    .pip_install("uv", "kaggle>=2.0", "six")
+    .add_local_file(LOCAL / "cluster/requirements-lock.txt", "/opt/build/requirements-lock.txt", copy=True)
+    .add_local_file(LOCAL / "cluster/overrides.txt", "/opt/build/overrides.txt", copy=True)
+    .run_commands(
+        # Kaggle's wheelhouse (same versions as the scorer); Kaggle strips '+' from names ("cu128" -> "+cu128")
+        "bash -c 'export KAGGLE_API_TOKEN=$KAGGLE_API_KEY && kaggle datasets download "
+        f"metric/gemma-4-developer-agent-wheelhouse -p {WHEELS} --unzip -q'",
+        f"bash -c 'cd {WHEELS} && for w in *.whl; do case $w in *cutlass*) rm -f $w; continue;; esac; "
+        "if [[ $w == *cu128* && $w != *+* ]]; then mv $w ${w/cu128/+cu128}; fi; done; ls | wc -l'",
+        "bash -c 'uv venv /opt/venv --python $(command -v python3.12 || command -v python3)'",
+        f"uv pip install --python /opt/venv/bin/python --find-links {WHEELS} --override /opt/build/overrides.txt "
+        "-r /opt/build/requirements-lock.txt",
+        "uv pip install --python /opt/venv/bin/python kaggle six",
+        "bash -c 'mkdir -p /opt/bootstrap/bin && ln -sf $(command -v uv) /opt/bootstrap/bin/uv'",
+        "/opt/venv/bin/python -c 'import vllm, torch, swegemma, adk_submission; print(vllm.__version__, torch.__version__)'",
+        secrets=[secret],
+    )
+    .env({"GDA_ROOT": GDA, "GDA_REPO": REPO, "PYTHONUNBUFFERED": "1", "GDA_GPU": GPU_ON})
+    .add_local_dir(LOCAL, REPO, ignore=[".git", ".git/**", ".env", ".env.*", "**/*.zip", "**/*.ipynb", "kaggle_datasets/**",
+                                        "results_cloud/**", "submissions/*/adapters/**", "**/__pycache__/**", "*.out", ".venv/**"])
+)
+
+
+def _prepare():
+    """Volume layout the cluster scripts expect; the venv and uv live in the image."""
+    os.makedirs(f"{GDA}/logs", exist_ok=True)
+    for link, target in ((f"{GDA}/venv", "/opt/venv"), (f"{GDA}/bootstrap", "/opt/bootstrap")):
+        if not os.path.islink(link):
+            if os.path.exists(link):
+                os.rename(link, f"{link}.old_{int(time.time())}")
+            os.symlink(target, link)
+    key = os.environ.get("WANDB_API_KEY", "").strip()
+    if key:                                               # the teacher job reads the key from this file
+        with open(f"{GDA}/.wandb_key", "w") as f:
+            f.write(key)
+        os.chmod(f"{GDA}/.wandb_key", 0o600)
+    Path(f"{GDA}/.gitlock").touch()
+    os.environ["KAGGLE_API_TOKEN"] = os.environ.get("KAGGLE_API_KEY", "")
+
+
+def _run(name, kind, cmd):
+    _prepare()
+    log = f"{GDA}/logs/{name}.out"
+    stop = threading.Event()
+
+    def committer():                                      # results become visible to other containers / `volume get`
+        while not stop.wait(120):
+            try:
+                vol.commit()
+            except Exception as e:
+                print(f"[modal] commit failed: {e}", flush=True)
+    threading.Thread(target=committer, daemon=True).start()
+    t0 = time.time()
+    env = {**os.environ, "SLURM_JOB_ID": name, "SLURM_ARRAY_JOB_ID": os.environ.get("SLURM_ARRAY_JOB_ID", name)}
+    with open(log, "a") as f:
+        f.write(f"===== {name} ({kind}) start {time.strftime('%Y-%m-%d %H:%M:%S')} : {cmd}\n")
+        f.flush()
+        p = subprocess.Popen(["bash", "-c", cmd], cwd=REPO, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        for line in p.stdout:
+            print(line, end="", flush=True)
+            f.write(line)
+            f.flush()
+        rc = p.wait()
+    secs = time.time() - t0
+    row = {"name": name, "kind": kind, "seconds": round(secs), "usd": round(secs / 3600 * usd_per_hour(kind), 3), "rc": rc,
+           "end": time.strftime("%Y-%m-%d %H:%M:%S")}
+    with open(log, "a") as f:
+        f.write(f"===== {name} exit {rc} after {secs / 60:.1f} min, ~${row['usd']:.2f}\n")
+    with open(f"{GDA}/logs/ledger.jsonl", "a") as f:
+        f.write(json.dumps(row) + "\n")
+    stop.set()
+    vol.commit()
+    return row
+
+
+COMMON = dict(image=image, volumes={GDA: vol}, secrets=[secret], timeout=8 * 3600)
+
+
+@app.function(cpu=KINDS["cpu"][1], memory=KINDS["cpu"][2] * 1024, **COMMON)
+def run_cpu(name, cmd, env=None):
+    os.environ.update(env or {})
+    return _run(name, "cpu", cmd)
+
+
+if GPU_ON == "1":
+    @app.function(gpu="L4", cpu=KINDS["l4"][1], memory=KINDS["l4"][2] * 1024, **COMMON)
+    def run_l4(name, cmd, env=None):
+        os.environ.update(env or {})
+        return _run(name, "l4", cmd)
+
+
+    @app.function(gpu="L40S", cpu=KINDS["l40s"][1], memory=KINDS["l40s"][2] * 1024, **COMMON)
+    def run_l40s(name, cmd, env=None):
+        os.environ.update(env or {})
+        return _run(name, "l40s", cmd)
+
+
+    @app.function(gpu="H100", cpu=KINDS["h100"][1], memory=KINDS["h100"][2] * 1024, **COMMON)
+    def run_h100(name, cmd, env=None):
+        os.environ.update(env or {})
+        return _run(name, "h100", cmd)
+
+
+    @app.function(gpu="H200", cpu=KINDS["h200"][1], memory=KINDS["h200"][2] * 1024, **COMMON)
+    def run_h200(name, cmd, env=None):
+        os.environ.update(env or {})
+        return _run(name, "h200", cmd)
+
+
+RUNNERS = {"cpu": run_cpu}
+if GPU_ON == "1":
+    RUNNERS.update({"l4": run_l4, "l40s": run_l40s, "h100": run_h100, "h200": run_h200})
+
+SETUP = r"""
+set -euo pipefail
+export PATH=$GDA_ROOT/bootstrap/bin:$PATH UV_CACHE_DIR=$GDA_ROOT/cache/uv KAGGLE_API_TOKEN=$KAGGLE_API_KEY
+PY=$GDA_ROOT/venv/bin/python
+echo "setup: $(nproc) CPUs, $(df -h $GDA_ROOT | awk 'NR==2{print $4}') free on the volume"
+mkdir -p $GDA_ROOT/data $GDA_ROOT/models $GDA_ROOT/results $GDA_ROOT/cache
+if [ ! -f $GDA_ROOT/data/tasks.jsonl ]; then
+  echo "== competition data (22 GB): download + unzip on local disk, then copy to the volume"
+  mkdir -p /tmp/comp && kaggle competitions download -c gemma-4-developer-agent -p /tmp/comp -q
+  (cd /tmp/comp && unzip -q gemma-4-developer-agent.zip && rm gemma-4-developer-agent.zip)
+  rsync -a /tmp/comp/ $GDA_ROOT/data/ && rm -rf /tmp/comp
+fi
+echo "== test libraries"
+[ -f $GDA_ROOT/testdeps/.done ] || $PY tools/build_testdeps.py
+for m in $MODELS; do
+  [ -f $GDA_ROOT/models/$m/config.json ] && { echo "== $m already there"; continue; }
+  echo "== weights $m"
+  kaggle models instances versions download "google/gemma-4/other/$m/2" -p /tmp/m_$m --untar -q
+  rsync -a /tmp/m_$m/ $GDA_ROOT/models/$m/ && rm -rf /tmp/m_$m
+done
+echo "== checks"
+$PY -c "import vllm, torch, swegemma, adk_submission; print('vllm', vllm.__version__, '| torch', torch.__version__, '| swegemma ok')"
+$PY -c "n=sum(1 for _ in open('$GDA_ROOT/data/tasks.jsonl')); print(n, 'tasks')"
+echo "snapshots: $(ls $GDA_ROOT/data/snapshots | wc -l)"
+du -sh $GDA_ROOT/data $GDA_ROOT/models/* $GDA_ROOT/testdeps 2>/dev/null || true
+echo SETUP DONE
+"""
+
+
+def _ledger_total():
+    f = LOCAL / "results_cloud" / "ledger.jsonl"
+    return sum(json.loads(l)["usd"] for l in open(f) if l.strip()) if f.exists() else 0.0
+
+
+def _record(row):
+    (LOCAL / "results_cloud").mkdir(exist_ok=True)
+    with open(LOCAL / "results_cloud" / "ledger.jsonl", "a") as f:
+        f.write(json.dumps(row) + "\n")
+    print(f"[modal] {row['name']}: exit {row['rc']}, {row['seconds'] / 60:.1f} min, ~${row['usd']:.2f} | "
+          f"total so far ~${_ledger_total():.2f} of ${BUDGET_USD:.0f}")
+
+
+@app.local_entrypoint()
+def setup(models: str = "gemma-4-e4b-it-qat-w4a16-ct gemma-4-31b-it-qat-w4a16-ct"):
+    row = run_cpu.remote(f"setup_{time.strftime('%m%d%H%M')}", SETUP, {"MODELS": models})
+    _record(row)
+
+
+@app.local_entrypoint()
+def job(kind: str, name: str, cmd: str, env: str = "", max_usd: float = 10.0):
+    """One job. env: 'K=V K2=V2'. max_usd is a hard cap: the container is killed (Modal timeout) once its run time
+    would cost more than that, and the job is refused if spent-so-far + max_usd would pass BUDGET_USD."""
+    if kind not in RUNNERS:
+        raise SystemExit(f"{kind}: GPU jobs need GDA_GPU=1 (and a payment method on the Modal account)")
+    spent = _ledger_total()
+    if spent + max_usd > BUDGET_USD:
+        raise SystemExit(f"budget: ~${spent:.2f} spent + up to ${max_usd:.2f} for this job > ${BUDGET_USD:.0f}")
+    timeout = int(min(8 * 3600, max_usd / usd_per_hour(kind) * 3600))
+    print(f"[modal] starting {name} on {kind} (~${usd_per_hour(kind):.2f}/h, cap ${max_usd:.2f} = {timeout / 3600:.1f} h); "
+          f"spent so far ~${spent:.2f}", flush=True)
+    extra = dict(kv.split("=", 1) for kv in env.split()) if env else {}
+    full = f"{name}_{time.strftime('%m%d%H%M%S')}"
+    t0 = time.time()
+    try:
+        row = RUNNERS[kind].with_options(timeout=timeout).remote(full, cmd, extra)
+    except Exception as e:                       # timeout / crash: count the time it ran
+        secs = time.time() - t0
+        row = {"name": full, "kind": kind, "seconds": round(secs), "usd": round(secs / 3600 * usd_per_hour(kind), 3),
+               "rc": f"error: {type(e).__name__}: {str(e)[:200]}", "end": time.strftime("%Y-%m-%d %H:%M:%S")}
+    _record(row)
