@@ -49,4 +49,4 @@ else
   echo "adapter: $ADAPTER ($(du -sh "$ADAPTER/adapter_model.safetensors" | cut -f1))"
 fi
 echo "run $I: $NAME on 29 test tasks | $(date)"
-SUB=$SUBDIR TASKS=$TASKS N=0 C=8 RESULTS=$GDA_ROOT/results/evlora_${JOB}_${I}_$NAME bash cluster/eval.sbatch
+SUB=$SUBDIR TASKS=$TASKS N=${EVAL_N:-0} C=8 RESULTS=$GDA_ROOT/results/evlora_${JOB}_${I}_$NAME bash cluster/eval.sbatch

@@ -110,9 +110,10 @@ def _run(name, kind, cmd):
                 print(f"[modal] commit failed: {e}", flush=True)
     threading.Thread(target=committer, daemon=True).start()
     t0 = time.time()
-    with open(f"{GDA}/logs/ledger.jsonl", "a") as f:
-        f.write(json.dumps({"event": "start", "name": name, "kind": kind, "t": t0,
-                            "cap_usd": float(os.environ.get("GDA_CAP_USD", "0") or 0)}) + "\n")
+    os.makedirs(f"{GDA}/logs/ledger", exist_ok=True)       # one file per job+event: parallel containers writing one
+    with open(f"{GDA}/logs/ledger/{name}.start.json", "w") as f:   # shared file overwrite each other's lines
+        json.dump({"event": "start", "name": name, "kind": kind, "t": t0,
+                   "cap_usd": float(os.environ.get("GDA_CAP_USD", "0") or 0)}, f)
     vol.commit()
     env = {**os.environ, "SLURM_JOB_ID": name, "SLURM_ARRAY_JOB_ID": os.environ.get("SLURM_ARRAY_JOB_ID", name)}
     with open(log, "a") as f:
@@ -129,8 +130,8 @@ def _run(name, kind, cmd):
            "end": time.strftime("%Y-%m-%d %H:%M:%S")}
     with open(log, "a") as f:
         f.write(f"===== {name} exit {rc} after {secs / 60:.1f} min, ~${row['usd']:.2f}\n")
-    with open(f"{GDA}/logs/ledger.jsonl", "a") as f:
-        f.write(json.dumps(row) + "\n")
+    with open(f"{GDA}/logs/ledger/{name}.end.json", "w") as f:
+        json.dump(row, f)
     stop.set()
     vol.commit()
     return row
@@ -207,11 +208,20 @@ echo SETUP DONE
 
 
 def _ledger():
+    rows = []
     try:
-        text = b"".join(vol.read_file("logs/ledger.jsonl")).decode()
+        rows += [json.loads(l) for l in b"".join(vol.read_file("logs/ledger.jsonl")).decode().splitlines() if l.strip()]
     except Exception:
-        return []
-    return [json.loads(l) for l in text.splitlines() if l.strip()]
+        pass
+    try:
+        for e in vol.listdir("logs/ledger"):
+            try:
+                rows.append(json.loads(b"".join(vol.read_file(e.path)).decode()))
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return rows
 
 
 def _spent(rows=None):
