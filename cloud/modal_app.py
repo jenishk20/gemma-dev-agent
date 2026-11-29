@@ -11,8 +11,9 @@
     $M run cloud/modal_app.py::job --kind l40s --name y --cmd 'SUB=submissions/e4b_baseline N=2 bash cluster/eval.sbatch'
     $M volume get gda logs/<name>.out -                                 # read a job's log
 
-Every job appends {name, kind, seconds, usd} to logs/ledger.jsonl on the volume and results_cloud/ledger.jsonl
-locally; `job` refuses to start once the local ledger reaches BUDGET_USD.
+Jobs are spawned and keep running on Modal after this Mac disconnects (use `modal run --detach`).
+Every job writes start/end rows to logs/ledger.jsonl on the volume; `status` prints them and the total, and a job
+is refused if total + its cap would pass BUDGET_USD. Each job's cap is enforced by Modal's timeout.
 """
 import json
 import os
@@ -109,6 +110,10 @@ def _run(name, kind, cmd):
                 print(f"[modal] commit failed: {e}", flush=True)
     threading.Thread(target=committer, daemon=True).start()
     t0 = time.time()
+    with open(f"{GDA}/logs/ledger.jsonl", "a") as f:
+        f.write(json.dumps({"event": "start", "name": name, "kind": kind, "t": t0,
+                            "cap_usd": float(os.environ.get("GDA_CAP_USD", "0") or 0)}) + "\n")
+    vol.commit()
     env = {**os.environ, "SLURM_JOB_ID": name, "SLURM_ARRAY_JOB_ID": os.environ.get("SLURM_ARRAY_JOB_ID", name)}
     with open(log, "a") as f:
         f.write(f"===== {name} ({kind}) start {time.strftime('%Y-%m-%d %H:%M:%S')} : {cmd}\n")
@@ -120,7 +125,7 @@ def _run(name, kind, cmd):
             f.flush()
         rc = p.wait()
     secs = time.time() - t0
-    row = {"name": name, "kind": kind, "seconds": round(secs), "usd": round(secs / 3600 * usd_per_hour(kind), 3), "rc": rc,
+    row = {"event": "end", "name": name, "kind": kind, "seconds": round(secs), "usd": round(secs / 3600 * usd_per_hour(kind), 3), "rc": rc,
            "end": time.strftime("%Y-%m-%d %H:%M:%S")}
     with open(log, "a") as f:
         f.write(f"===== {name} exit {rc} after {secs / 60:.1f} min, ~${row['usd']:.2f}\n")
@@ -184,10 +189,13 @@ fi
 echo "== test libraries"
 [ -f $GDA_ROOT/testdeps/.done ] || $PY tools/build_testdeps.py
 for m in $MODELS; do
-  [ -f $GDA_ROOT/models/$m/config.json ] && { echo "== $m already there"; continue; }
+  [ -f $GDA_ROOT/models/$m/.done ] && { echo "== $m already there"; continue; }
   echo "== weights $m"
+  rm -rf $GDA_ROOT/models/$m /tmp/m_$m
   kaggle models instances versions download "google/gemma-4/other/$m/2" -p /tmp/m_$m --untar -q
+  rm -f /tmp/m_$m/*.tar.gz                                  # the archive --untar leaves behind
   rsync -a /tmp/m_$m/ $GDA_ROOT/models/$m/ && rm -rf /tmp/m_$m
+  ls -la $GDA_ROOT/models/$m && date > $GDA_ROOT/models/$m/.done
 done
 echo "== checks"
 $PY -c "import vllm, torch, swegemma, adk_submission; print('vllm', vllm.__version__, '| torch', torch.__version__, '| swegemma ok')"
@@ -198,44 +206,60 @@ echo SETUP DONE
 """
 
 
-def _ledger_total():
-    f = LOCAL / "results_cloud" / "ledger.jsonl"
-    return sum(json.loads(l)["usd"] for l in open(f) if l.strip()) if f.exists() else 0.0
+def _ledger():
+    try:
+        text = b"".join(vol.read_file("logs/ledger.jsonl")).decode()
+    except Exception:
+        return []
+    return [json.loads(l) for l in text.splitlines() if l.strip()]
 
 
-def _record(row):
-    (LOCAL / "results_cloud").mkdir(exist_ok=True)
-    with open(LOCAL / "results_cloud" / "ledger.jsonl", "a") as f:
-        f.write(json.dumps(row) + "\n")
-    print(f"[modal] {row['name']}: exit {row['rc']}, {row['seconds'] / 60:.1f} min, ~${row['usd']:.2f} | "
-          f"total so far ~${_ledger_total():.2f} of ${BUDGET_USD:.0f}")
+def _spent(rows=None):
+    """Finished jobs at their cost; started-but-unfinished jobs (running, or killed at their cap) at
+    min(cap, time so far), i.e. never under-counted."""
+    rows = _ledger() if rows is None else rows
+    ended = {r["name"]: r for r in rows if r.get("event", "end") == "end"}
+    total = sum(r["usd"] for r in ended.values())
+    for r in rows:
+        if r.get("event") == "start" and r["name"] not in ended:
+            so_far = (time.time() - r["t"]) / 3600 * usd_per_hour(r["kind"])
+            total += min(r["cap_usd"], so_far) if r["cap_usd"] else so_far
+    return total
+
+
+def _spawn(kind, name, cmd, env, max_usd):
+    if kind not in RUNNERS:
+        raise SystemExit(f"{kind}: GPU jobs need GDA_GPU=1 (and a payment method on the Modal account)")
+    spent = _spent()
+    if spent + max_usd > BUDGET_USD:
+        raise SystemExit(f"budget: ~${spent:.2f} spent + up to ${max_usd:.2f} for this job > ${BUDGET_USD:.0f}")
+    timeout = int(min(8 * 3600, max_usd / usd_per_hour(kind) * 3600))
+    full = f"{name}_{time.strftime('%m%d%H%M%S')}"
+    call = RUNNERS[kind].with_options(timeout=timeout).spawn(full, cmd, {**env, "GDA_CAP_USD": str(max_usd)})
+    print(f"[modal] started {full} on {kind} (~${usd_per_hour(kind):.2f}/h, cap ${max_usd:.2f} = {timeout / 3600:.1f} h); "
+          f"spent so far ~${spent:.2f} of ${BUDGET_USD:.0f}\n  log: modal volume get gda logs/{full}.out -   (call {call.object_id})")
 
 
 @app.local_entrypoint()
-def setup(models: str = "gemma-4-e4b-it-qat-w4a16-ct gemma-4-31b-it-qat-w4a16-ct"):
-    row = run_cpu.remote(f"setup_{time.strftime('%m%d%H%M')}", SETUP, {"MODELS": models})
-    _record(row)
+def setup(models: str = "gemma-4-e4b-it-qat-w4a16-ct gemma-4-31b-it-qat-w4a16-ct", max_usd: float = 5.0):
+    _spawn("cpu", "setup", SETUP, {"MODELS": models}, max_usd)
 
 
 @app.local_entrypoint()
 def job(kind: str, name: str, cmd: str, env: str = "", max_usd: float = 10.0):
-    """One job. env: 'K=V K2=V2'. max_usd is a hard cap: the container is killed (Modal timeout) once its run time
-    would cost more than that, and the job is refused if spent-so-far + max_usd would pass BUDGET_USD."""
-    if kind not in RUNNERS:
-        raise SystemExit(f"{kind}: GPU jobs need GDA_GPU=1 (and a payment method on the Modal account)")
-    spent = _ledger_total()
-    if spent + max_usd > BUDGET_USD:
-        raise SystemExit(f"budget: ~${spent:.2f} spent + up to ${max_usd:.2f} for this job > ${BUDGET_USD:.0f}")
-    timeout = int(min(8 * 3600, max_usd / usd_per_hour(kind) * 3600))
-    print(f"[modal] starting {name} on {kind} (~${usd_per_hour(kind):.2f}/h, cap ${max_usd:.2f} = {timeout / 3600:.1f} h); "
-          f"spent so far ~${spent:.2f}", flush=True)
-    extra = dict(kv.split("=", 1) for kv in env.split()) if env else {}
-    full = f"{name}_{time.strftime('%m%d%H%M%S')}"
-    t0 = time.time()
-    try:
-        row = RUNNERS[kind].with_options(timeout=timeout).remote(full, cmd, extra)
-    except Exception as e:                       # timeout / crash: count the time it ran
-        secs = time.time() - t0
-        row = {"name": full, "kind": kind, "seconds": round(secs), "usd": round(secs / 3600 * usd_per_hour(kind), 3),
-               "rc": f"error: {type(e).__name__}: {str(e)[:200]}", "end": time.strftime("%Y-%m-%d %H:%M:%S")}
-    _record(row)
+    """Start one job and return (it keeps running on Modal: run with --detach). env: 'K=V K2=V2'.
+    max_usd is a hard cap: Modal kills the container once its run time would cost more; the job is refused
+    if spent-so-far + max_usd would pass BUDGET_USD."""
+    _spawn(kind, name, cmd, dict(kv.split("=", 1) for kv in env.split()) if env else {}, max_usd)
+
+
+@app.local_entrypoint()
+def status():
+    rows = _ledger()
+    ended = {r["name"] for r in rows if r.get("event", "end") == "end"}
+    for r in rows:
+        if r.get("event", "end") == "end":
+            print(f"  done     {r['name']:40s} {r['kind']:5s} {r['seconds'] / 60:6.1f} min  ${r['usd']:.2f}  exit {r['rc']}")
+        elif r["name"] not in ended:
+            print(f"  running  {r['name']:40s} {r['kind']:5s} {(time.time() - r['t']) / 60:6.1f} min  (cap ${r['cap_usd']:.2f})")
+    print(f"spent ~${_spent(rows):.2f} of ${BUDGET_USD:.0f}")

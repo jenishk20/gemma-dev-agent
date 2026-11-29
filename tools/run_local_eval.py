@@ -242,7 +242,9 @@ def main():
         guard.install()
         install_litellm_reasoning_patch()
         registry = ModelRegistry()
-        registry.register(model, LiteLlm(model=f"openai/{args.teacher}", api_base=args.teacher_base, api_key=key))
+        # a hung request would otherwise eat the task's whole clock; retry it instead
+        registry.register(model, LiteLlm(model=f"openai/{args.teacher}", api_base=args.teacher_base, api_key=key,
+                                         timeout=150, num_retries=2))
         print(f"teacher mode: {args.teacher} via {args.teacher_base}, budget ${args.budget_usd:.2f}", flush=True)
         server.start = server.stop = lambda *a, **k: None
     server.start()
