@@ -46,8 +46,8 @@ fi
 export PYTHONPATH=$GDA_ROOT/pylib
 "$PY" -c "import peft, transformers, torch; print('peft', peft.__version__, '| transformers', transformers.__version__, '| torch', torch.__version__)"
 
-DATA=$GDA_ROOT/data/sft/${NAME}.jsonl
-"$PY" training/build_sft.py --runs $(ls -d "$GDA_ROOT"/results/$RUNS) --tasks "$GDA_ROOT/data/tasks.jsonl" --out "$DATA"
+DATA=${DATA_FILE:-$GDA_ROOT/data/sft/${NAME}.jsonl}       # DATA_FILE: a ready-made file (e.g. from build_sft_swesmith.py)
+[ -n "$DATA_FILE" ] || "$PY" training/build_sft.py --runs $(ls -d "$GDA_ROOT"/results/$RUNS) --tasks "$GDA_ROOT/data/tasks.jsonl" --out "$DATA"
 "$PY" training/train_lora.py --data "$DATA" --model "$GDA_ROOT/models/$MODEL" --show 1
 "$PY" training/train_lora.py --data "$DATA" --model "$GDA_ROOT/models/$MODEL" --rank "$RANK" --check-load
 [ "$ONLY_CHECK" = 1 ] && { echo "check only: done $(date)"; exit 0; }
