@@ -33,7 +33,7 @@ LOCAL = Path(__file__).resolve().parent.parent
 GPU_HOUR = {None: 0.0, "L4": 0.7992, "L40S": 1.9512, "A100-80GB": 2.4984, "H100": 3.9492, "H200": 4.5396}
 CORE_HOUR, GIB_HOUR = 0.04716, 0.007992
 KINDS = {  # kind: (gpu, physical cores, memory GiB)
-    "cpu": (None, 8, 24),
+    "cpu": (None, 8, 48),
     "l4": ("L4", 8, 32),
     "l40s": ("L40S", 8, 32),
     "h100": ("H100", 8, 64),
@@ -99,6 +99,16 @@ def _prepare():
 
 def _run(name, kind, cmd):
     _prepare()
+    if os.path.exists(f"{GDA}/logs/ledger/{name}.start.json"):
+        # Modal restarted this container (preemption / crash): never start the job over in the same results
+        # folder (a restarted try mixed several partial attempts into one folder). Record and stop.
+        msg = f"===== {name}: container restarted by Modal; not running the job again (start it fresh if needed)\n"
+        print(msg, flush=True)
+        with open(f"{GDA}/logs/{name}.out", "a") as f:
+            f.write(msg)
+        vol.commit()
+        return {"event": "end", "name": name, "kind": kind, "seconds": 0, "usd": 0.0, "rc": "restarted-skipped",
+                "end": time.strftime("%Y-%m-%d %H:%M:%S")}
     log = f"{GDA}/logs/{name}.out"
     stop = threading.Event()
 
